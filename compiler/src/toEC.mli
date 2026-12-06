@@ -31,6 +31,13 @@ type global_options = {
 
 val default_global_options : global_options
 
+(* The language of the output: EasyCrypt, or Gaudí's Crypt (Lean 4), whose
+   modules are EasyCrypt's in another concrete syntax; the argument is the Lean
+   namespace of the output. *)
+type lang = EasyCrypt | Gaudi of string
+
+val lang : lang ref
+
 val ty_expr : Prog.expr -> Prog.ty
 val ty_lval : Prog.lval -> Prog.ty
 val extract :

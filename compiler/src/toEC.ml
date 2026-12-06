@@ -880,6 +880,232 @@ let pp_ec_item fmt it =
 let pp_ec_prog fmt (prog:ec_prog) = Format.fprintf fmt "@[<v>%a@]" (pp_list "@ @ " pp_ec_item) prog
 
 (* ------------------------------------------------------------------- *)
+(* Gaudí's Crypt (Lean 4) pretty-printing of the same AST.
+
+   Gaudí's modules are EasyCrypt's with another concrete syntax: a read of a
+   program variable carries a sigil ([$x]), conditions are booleans, a call is
+   [x <- call M.f (e)], and the last statement of a procedure is its [return].
+   The names of the types and operators are those of [eclib], which the Lean
+   library [GaudisCrypt.Lib.Jasmin] defines under the same names. *)
+
+type lang = EasyCrypt | Gaudi of string (* the Lean namespace of the output *)
+
+let lang = ref EasyCrypt
+
+module GaudiPP = struct
+  let lean_keywords = Ss.of_list [
+    "at"; "from"; "have"; "show"; "do"; "end"; "fun"; "in"; "then"; "else";
+    "if"; "let"; "match"; "with"; "by"; "open"; "def"; "theorem"; "where";
+    "instance"; "class"; "structure"; "deriving"; "namespace"; "section";
+    "variable"; "universe"; "import"; "return"; "for"; "unless"; "mut";
+    "calc"; "using"; "suffices"; "obtain"; "macro"; "syntax"; "notation";
+    "attribute"; "private"; "protected"; "partial"; "unsafe"; "mutual";
+    "example"; "axiom"; "abbrev"; "inductive"; "extends"; "nomatch"; "nofun";
+    "this"; "res"; "arg"; "call"; "proc"; "var"; "module"; "while" ]
+
+  (* a variable's name: no surrounding space (the discarded results are
+     named " __"), not a Lean keyword, not underscores alone *)
+  let name s =
+    let s = String.trim s in
+    if Ss.mem s lean_keywords then s ^ "_"
+    else if s <> "" && String.for_all (fun c -> c = '_') s then "u" ^ s
+    else s
+
+  (* the program variables in scope, with their Lean names *)
+  type vars = string Ms.t
+
+  let pp_ident (vars: vars) fmt (id: ec_ident) =
+    let key = String.concat "." id in
+    match Ms.find_opt key vars with
+    | Some x -> Format.fprintf fmt "$%s" x
+    | None -> Format.fprintf fmt "%s" key
+
+  (* EasyCrypt's infix operators: a Lean infix operator, a decidable
+     proposition, or a function of the library *)
+  type infix = Bin of string | Dec of string | Fun of string
+
+  let infix s =
+    match s with
+    | "=" -> Bin "==" | "<>" -> Bin "!="
+    | "/\\" | "&&" -> Bin "&&" | "\\/" | "||" -> Bin "||"
+    | "<" -> Dec "<" | "<=" -> Dec "≤"
+    | "%/" -> Bin "/" | "%%" -> Bin "%"
+    | "+" | "-" | "*" | "^" | "::" | "++" -> Bin s
+    | "`&`" -> Bin "&&&" | "`|`" -> Bin "|||" | "`^`" -> Bin "^^^"
+    | "`>>`" -> Fun "JWord.shr" | "`<<`" -> Fun "JWord.shl"
+    | "`|>>`" -> Fun "JWord.sar"
+    | "`|<<|`" -> Fun "JWord.rol" | "`|>>|`" -> Fun "JWord.ror"
+    | "\\zquot" -> Fun "Int.tdiv" | "\\zrem" -> Fun "Int.tmod"
+    | _ ->
+      if String.length s > 1 && s.[0] = '\\'
+      then Fun ("JWord." ^ String.sub s 1 (String.length s - 1))
+      else Fun s
+
+  let rec pp_e (vars: vars) fmt e =
+    let pp = pp_e vars in
+    match e with
+    | Econst z ->
+        if Z.leq Z.zero z then Format.fprintf fmt "%a" Z.pp_print z
+        else Format.fprintf fmt "(%a)" Z.pp_print z
+    | Ebool b -> pp_bool fmt b
+    | Eident s -> pp_ident vars fmt s
+    | Eapp (f, ops) ->
+        Format.fprintf fmt "@[(%a)@]" (pp_list "@ " pp) (f :: ops)
+    | Efun1 (x, e) ->
+        Format.fprintf fmt "@[(fun %s => %a)@]" (name x)
+          (pp_e (Ms.remove x vars)) e
+    | Eop2 (ArrayGet, a, i) ->
+        Format.fprintf fmt "@[(jget %a@ %a)@]" pp a pp i
+    | Eop2 (Plus, a, b) -> Format.fprintf fmt "@[(%a +@ %a)@]" pp a pp b
+    | Eop2 (Infix s, a, b) -> begin
+        match infix s with
+        | Bin o -> Format.fprintf fmt "@[(%a %s@ %a)@]" pp a o pp b
+        | Dec o -> Format.fprintf fmt "@[(decide (%a %s@ %a))@]" pp a o pp b
+        | Fun f -> Format.fprintf fmt "@[(%s %a@ %a)@]" f pp a pp b
+      end
+    | Eop2 (Prefix s, a, b) -> Format.fprintf fmt "@[(%s@ %a %a)@]" s pp a pp b
+    | Eop3 ((Ternary | If), c, a, b) ->
+        Format.fprintf fmt "@[(if %a then %a else %a)@]" pp c pp a pp b
+    | Eop3 (InORange, a, b, c) ->
+        Format.fprintf fmt "@[(decide (%a ≤ %a ∧ %a < %a))@]" pp a pp b pp b pp c
+    | Elist es -> Format.fprintf fmt "@[[%a]@]" (pp_list ",@ " pp) es
+    | Etuple es -> Format.fprintf fmt "@[(%a)@]" (pp_list ",@ " pp) es
+
+  let lv_name (vars: vars) (id: ec_ident) =
+    let key = String.concat "." id in
+    match Ms.find_opt key vars with Some x -> x | None -> name key
+
+  (* the variable a left value writes, and what is written to it *)
+  let lvalue vars (lv: ec_lvalue) =
+    match lv with
+    | LvIdent id -> lv_name vars id
+    | LvArrItem (id, _) -> lv_name vars id
+
+  let rec pp_stmt mname vars fmt stmt =
+    Format.fprintf fmt "@[<v>%a@]" (pp_list "@ " (pp_instr mname vars)) stmt
+
+  and pp_instr mname vars fmt instr =
+    let pp = pp_e vars in
+    let pp_lvs fmt lvs =
+      Format.fprintf fmt "@[%a@]" (pp_list ",@ " pp_string)
+        (List.map (lvalue vars) lvs)
+    in
+    match instr with
+    | ESasgn ([LvArrItem (id, i)], e) ->
+        Format.fprintf fmt "@[%s <-@ (jset %a %a %a);@]" (lv_name vars id)
+          (pp_ident vars) id pp i pp e
+    | ESasgn (lvs, e) ->
+        if List.exists (function LvArrItem _ -> true | _ -> false) lvs then
+          Format.fprintf fmt "@[-- UNSUPPORTED (an array cell in a tuple): %a@]"
+            pp_ec_ast_instr instr
+        else Format.fprintf fmt "@[%a <-@ %a;@]" pp_lvs lvs pp e
+    | EScall (lvs, f, args) ->
+        let callee =
+          match f with [g] -> mname ^ "." ^ g | _ -> String.concat "." f
+        in
+        let pp_res fmt lvs =
+          if lvs = [] then Format.fprintf fmt "_" else pp_lvs fmt lvs
+        in
+        Format.fprintf fmt "@[%a <- call %s (%a);@]" pp_res lvs callee
+          (pp_list ",@ " pp) args
+    | ESsample (lvs, e) -> Format.fprintf fmt "@[%a <$@ %a;@]" pp_lvs lvs pp e
+    | ESif (e, c1, []) ->
+        Format.fprintf fmt "@[<v>if (%a) {@   %a@ }@]" pp e
+          (pp_stmt mname vars) c1
+    | ESif (e, c1, c2) ->
+        Format.fprintf fmt "@[<v>if (%a) {@   %a@ } else {@   %a@ }@]" pp e
+          (pp_stmt mname vars) c1 (pp_stmt mname vars) c2
+    | ESwhile (e, c) ->
+        Format.fprintf fmt "@[<v>while (%a) {@   %a@ }@]" pp e
+          (pp_stmt mname vars) c
+    | ESreturn e -> Format.fprintf fmt "@[return %a@]" pp e
+    | EScomment s -> Format.fprintf fmt "@[-- %s@]" s
+
+  let pp_rty fmt rtys =
+    if rtys = [] then Format.fprintf fmt "unit"
+    else Format.fprintf fmt "(@[%a@])" (pp_list " ×@ " pp_string) rtys
+
+  let pp_vdecl fmt (x, ty) = Format.fprintf fmt "%s : %s" (name x) ty
+
+  let pp_fun mname (gvars: vars) fmt (f: ec_fun) =
+    let vars =
+      List.fold_left (fun m (x, _) -> Ms.add x (name x) m) gvars
+        (f.decl.args @ f.locals)
+    in
+    let has_return =
+      List.exists (function ESreturn _ -> true | _ -> false) f.stmt
+    in
+    let pp_locals fmt locals =
+      if locals <> [] then
+        Format.fprintf fmt "@[var %a;@]@ " (pp_list ",@ " pp_vdecl) locals
+    in
+    Format.fprintf fmt "@[<v>@[proc %s (@[%a@]) : %a {@]@   @[<v>%a%a%s@]@ };@]"
+      f.decl.fname
+      (pp_list ",@ " pp_vdecl) f.decl.args
+      pp_rty f.decl.rtys
+      pp_locals f.locals
+      (pp_stmt mname vars) f.stmt
+      (if has_return then "" else "\nreturn ()")
+
+  let pp_fun_decl fmt (d: ec_fun_decl) =
+    Format.fprintf fmt "@[proc %s (@[%a@]) -> %a;@]" d.fname
+      (pp_list ",@ " pp_vdecl) d.args pp_rty d.rtys
+
+  let standard_theories = Ss.of_list ["AllCore"; "IntDiv"; "CoreMap"; "List"; "Distr"]
+
+  let pp_item fmt it =
+    match it with
+    | IrequireImport is ->
+        (* the array theories: one declaration per instance *)
+        let is = List.filter (fun i -> not (Ss.mem i standard_theories)) is in
+        pp_list "@ " (fun fmt i -> Format.fprintf fmt "jasmin_theory %s" i) fmt is
+    | Iimport is ->
+        pp_list "@ " (fun fmt i -> Format.fprintf fmt "open %s" i) fmt is
+    | IfromRequireImport _ -> ()
+    | Iabbrev (a, e) ->
+        Format.fprintf fmt "@[abbrev %s :=@ @[%a@]@]" a (pp_e Ms.empty) e
+    | Iop (a, _, e) ->
+        Format.fprintf fmt "@[def %s :=@ @[%a@]@]" a (pp_e Ms.empty) e
+    | ImoduleType mt ->
+        Format.fprintf fmt "@[<v>@[moduletype %s {@]@   @[<v>%a@]@ }@]" mt.name
+          (pp_list "@ " pp_fun_decl) mt.funs
+    | Imodule m ->
+        (* the module's variables are global variables under its name *)
+        let gvars =
+          List.fold_left (fun vs (x, _) -> Ms.add x (m.name ^ "." ^ name x) vs)
+            (Ms.singleton "Glob.mem" "Glob.mem") m.vars
+        in
+        let pp_gvar fmt (x, ty) =
+          Format.fprintf fmt "global_var %s.%s : %s@ " m.name (name x) ty
+        in
+        let pp_params fmt ps =
+          if ps <> [] then
+            Format.fprintf fmt " using (@[%a@])"
+              (pp_list ",@ " (fun fmt (x, t) -> Format.fprintf fmt "%s : %s" x t)) ps
+        in
+        Format.fprintf fmt "@[<v>%a@[module %s%a {@]@   @[<v>%a@]@ }@]"
+          (pp_list "" pp_gvar) m.vars m.name pp_params m.params
+          (pp_list "@ " (pp_fun m.name gvars)) m.funs
+
+  let pp_prog ns fmt (prog: ec_prog) =
+    (* Lean's imports come first: the model of the architecture *)
+    let models =
+      List.concat_map (function IfromRequireImport ("Jasmin", ms) -> ms | _ -> []) prog
+    in
+    let items =
+      List.filter (function
+        | IfromRequireImport _ -> false
+        | IrequireImport is ->
+            List.exists (fun i -> not (Ss.mem i standard_theories)) is
+        | _ -> true) prog
+    in
+    Format.fprintf fmt
+      "@[<v>%a@ @ open GaudisCrypt GaudisCrypt.Jasmin@ @ namespace %s@ @ %a@ @ end %s@]"
+      (pp_list "@ " (fun fmt m -> Format.fprintf fmt "import GaudisCrypt.Lib.Jasmin.%s" m))
+      models ns (pp_list "@ @ " pp_item) items ns
+end
+
+(* ------------------------------------------------------------------- *)
 (* Array theory cloning *)
 
 (* For negative lengths, we need to import Int. We import it systematically. *)
@@ -2192,7 +2418,10 @@ struct
       [top_mod]
 
   let pp_prog env asmOp global_options fmt globs funcs =
-    Format.fprintf fmt "%a@." pp_ec_prog (toec_prog env asmOp global_options globs funcs)
+    let prog = toec_prog env asmOp global_options globs funcs in
+    match !lang with
+    | EasyCrypt -> Format.fprintf fmt "%a@." pp_ec_prog prog
+    | Gaudi ns -> Format.fprintf fmt "%a@." (GaudiPP.pp_prog ns) prog
 
 end
 

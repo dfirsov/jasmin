@@ -6,7 +6,10 @@ open Utils
 let extract_to_file prog arch pd msfsz asmOp model amodel global_options
     fnames array_dir outfile =
   let array_dir =
-    if array_dir = None then Option.map Filename.dirname outfile else array_dir
+    (* Gaudí has the array theories as declarations of the output itself *)
+    if !ToEC.lang <> ToEC.EasyCrypt then None
+    else if array_dir = None then Option.map Filename.dirname outfile
+    else array_dir
   in
   let fmt, close =
     match outfile with
@@ -40,8 +43,21 @@ let parse_and_extract arch call_conv idirs =
     with Annot.AnnotationError (loc, code) ->
       hierror ~loc:(Lone loc) ~kind:"annotation error" "%t" code
   in
-  fun model amodel global_options functions array_dir output pass file warn ->
+  fun model amodel global_options functions array_dir output gaudi pass file warn ->
     if not warn then nowarning ();
+    (match gaudi with
+     | None -> ()
+     | Some ns ->
+         (* the namespace: the one given, else the output's (or the source's)
+            file name *)
+         let ns =
+           if ns <> "" then ns
+           else
+             String.capitalize_ascii
+               (Filename.remove_extension
+                  (Filename.basename (Option.default file output)))
+         in
+         ToEC.lang := ToEC.Gaudi ns);
     match
       extract model amodel global_options functions array_dir output pass file
     with
@@ -182,6 +198,18 @@ let array_dir =
     & opt (some dir) None
     & info [ "oa"; "output-array" ] ~docv:"OUTPUT DIR" ~doc)
 
+let gaudi =
+  let doc =
+    "Extract to Gaudí's Crypt (Lean 4) instead of EasyCrypt: the same modules \
+     in Gaudí's concrete syntax, over the Lean library GaudisCrypt.Lib.Jasmin. \
+     The optional argument is the Lean namespace of the output (default: the \
+     name of the output file)."
+  in
+  Arg.(
+    value
+    & opt ~vopt:(Some "") (some string) None
+    & info [ "gaudi" ] ~docv:"NAMESPACE" ~doc)
+
 let file =
   let doc = "The Jasmin source file to extract" in
   Arg.(required & pos 0 (some non_dir_file) None & info [] ~docv:"JAZZ" ~doc)
@@ -202,6 +230,6 @@ let () =
   Cmd.v info
     Term.(
       const parse_and_extract $ arch $ call_conv $ idirs $ model $ array_model
-      $ global_model $ functions $ array_dir $ output $ after_pass
+      $ global_model $ functions $ array_dir $ output $ gaudi $ after_pass
       $ file $ warn)
   |> Cmd.eval |> exit
