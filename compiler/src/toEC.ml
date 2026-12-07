@@ -901,7 +901,12 @@ module GaudiPP = struct
     "calc"; "using"; "suffices"; "obtain"; "macro"; "syntax"; "notation";
     "attribute"; "private"; "protected"; "partial"; "unsafe"; "mutual";
     "example"; "axiom"; "abbrev"; "inductive"; "extends"; "nomatch"; "nofun";
-    "this"; "res"; "arg"; "call"; "proc"; "var"; "module"; "while" ]
+    "this"; "res"; "arg"; "call"; "proc"; "var"; "module"; "while";
+    "prefix"; "infix"; "infixl"; "infixr"; "postfix"; "local"; "scoped";
+    "export"; "opaque"; "noncomputable"; "elab"; "initialize"; "omit";
+    "include"; "public"; "meta"; "nonrec"; "lemma"; "forall"; "exists";
+    "hiding"; "renaming"; "sorry"; "try"; "catch"; "finally"; "break";
+    "continue"; "skip"; "hole"; "uses"; "glob" ]
 
   (* a variable's name: no surrounding space (the discarded results are
      named " __"), not a Lean keyword, not underscores alone *)
@@ -1000,8 +1005,11 @@ module GaudiPP = struct
             pp_ec_ast_instr instr
         else Format.fprintf fmt "@[%a <-@ %a;@]" pp_lvs lvs pp e
     | EScall (lvs, f, args) ->
+        (* a procedure of the module itself, or of a module parameter *)
         let callee =
-          match f with [g] -> mname ^ "." ^ g | _ -> String.concat "." f
+          match f with
+          | [g] when not (String.contains g '.') -> mname ^ "." ^ g
+          | _ -> String.concat "." f
         in
         let pp_res fmt lvs =
           if lvs = [] then Format.fprintf fmt "_" else pp_lvs fmt lvs
@@ -1021,11 +1029,16 @@ module GaudiPP = struct
     | ESreturn e -> Format.fprintf fmt "@[return %a@]" pp e
     | EScomment s -> Format.fprintf fmt "@[-- %s@]" s
 
-  let pp_rty fmt rtys =
-    if rtys = [] then Format.fprintf fmt "unit"
-    else Format.fprintf fmt "(@[%a@])" (pp_list " ×@ " pp_string) rtys
+  (* EasyCrypt's base types are Lean's own (its decision procedures know
+     them by name) *)
+  let ty s =
+    match s with "int" -> "ℤ" | "bool" -> "Bool" | "unit" -> "Unit" | _ -> s
 
-  let pp_vdecl fmt (x, ty) = Format.fprintf fmt "%s : %s" (name x) ty
+  let pp_rty fmt rtys =
+    if rtys = [] then Format.fprintf fmt "Unit"
+    else Format.fprintf fmt "(%a)" (pp_list " × " pp_string) (List.map ty rtys)
+
+  let pp_vdecl fmt (x, t) = Format.fprintf fmt "%s : %s" (name x) (ty t)
 
   let pp_fun mname (gvars: vars) fmt (f: ec_fun) =
     let vars =
@@ -1039,7 +1052,7 @@ module GaudiPP = struct
       if locals <> [] then
         Format.fprintf fmt "@[var %a;@]@ " (pp_list ",@ " pp_vdecl) locals
     in
-    Format.fprintf fmt "@[<v>@[proc %s (@[%a@]) : %a {@]@   @[<v>%a%a%s@]@ };@]"
+    Format.fprintf fmt "@[<v>@[<hov 4>proc %s (@[%a@]) :@ %a {@]@   @[<v>%a%a%s@]@ };@]"
       f.decl.fname
       (pp_list ",@ " pp_vdecl) f.decl.args
       pp_rty f.decl.rtys
@@ -1075,8 +1088,16 @@ module GaudiPP = struct
           List.fold_left (fun vs (x, _) -> Ms.add x (m.name ^ "." ^ name x) vs)
             (Ms.singleton "Glob.mem" "Glob.mem") m.vars
         in
-        let pp_gvar fmt (x, ty) =
-          Format.fprintf fmt "global_var %s.%s : %s@ " m.name (name x) ty
+        let pp_gvar fmt (x, t) =
+          Format.fprintf fmt "global_var %s.%s : %s@ " m.name (name x) (ty t)
+        in
+        (* the module as its own procedures call it: applied to its
+           parameters *)
+        let self =
+          if m.params = [] then m.name
+          else
+            Format.asprintf "%s(%s)" m.name
+              (String.concat ", " (List.map fst m.params))
         in
         let pp_params fmt ps =
           if ps <> [] then
@@ -1085,7 +1106,20 @@ module GaudiPP = struct
         in
         Format.fprintf fmt "@[<v>%a@[module %s%a {@]@   @[<v>%a@]@ }@]"
           (pp_list "" pp_gvar) m.vars m.name pp_params m.params
-          (pp_list "@ " (pp_fun m.name gvars)) m.funs
+          (pp_list "@ " (pp_fun self gvars)) m.funs
+
+  (* the number of statements of a procedure body *)
+  let rec size_stmt stmt = List.fold_left (fun n i -> n + size_instr i) 0 stmt
+  and size_instr = function
+    | ESif (_, c1, c2) -> 1 + size_stmt c1 + size_stmt c2
+    | ESwhile (_, c) -> 1 + size_stmt c
+    | _ -> 1
+
+  (* Lean elaborates a sequence of statements, and a module's procedures,
+     recursively: a long procedure, a module of many procedures need more
+     than the default depth *)
+  let long_proc = 50
+  let many_procs = 20
 
   let pp_prog ns fmt (prog: ec_prog) =
     (* Lean's imports come first: the model of the architecture *)
@@ -1099,10 +1133,19 @@ module GaudiPP = struct
             List.exists (fun i -> not (Ss.mem i standard_theories)) is
         | _ -> true) prog
     in
+    let deep =
+      List.exists (function
+        | Imodule m ->
+            List.length m.funs > many_procs
+            || List.exists (fun (f: ec_fun) -> size_stmt f.stmt > long_proc) m.funs
+        | _ -> false) prog
+    in
     Format.fprintf fmt
-      "@[<v>%a@ @ open GaudisCrypt GaudisCrypt.Jasmin@ @ namespace %s@ @ %a@ @ end %s@]"
+      "@[<v>%a@ @ open GaudisCrypt GaudisCrypt.Jasmin@ @ %snamespace %s@ @ %a@ @ end %s@]"
       (pp_list "@ " (fun fmt m -> Format.fprintf fmt "import GaudisCrypt.Lib.Jasmin.%s" m))
-      models ns (pp_list "@ @ " pp_item) items ns
+      models
+      (if deep then "set_option maxRecDepth 100000\n\n" else "")
+      ns (pp_list "@ @ " pp_item) items ns
 end
 
 (* ------------------------------------------------------------------- *)
