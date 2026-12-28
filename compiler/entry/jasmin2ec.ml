@@ -69,7 +69,7 @@ let parse_and_extract arch call_conv idirs =
 let model =
   let alts =
     [ ("normal", Normal); ("CT", ConstantTime); ("CTG", ConstantTimeGlobal);
-      ("declassify", Declassify) ]
+      ("declassify", Declassify); ("steps", Steps) ]
   in
   let doc =
     "Extraction model.
@@ -81,7 +81,11 @@ let model =
     global variable.
     $(b,declassify): Functions additionally return leakage, but only for
     values explicitly revealed with the $(b,#declassify) operator: the full
-    declassified value is leaked, nothing is leaked automatically."
+    declassified value is leaked, nothing is leaked automatically.
+    $(b,steps): A global variable $(b,steps) counts the steps of the run: every
+    instruction adds its cost, one for the instruction and one for each
+    operator, memory access and array access in it; the test of a loop is
+    paid each time it is evaluated."
   in
   Arg.(value & opt (Arg.enum alts) Normal & info [ "m"; "model" ] ~doc)
 

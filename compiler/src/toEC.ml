@@ -357,6 +357,11 @@ let internal_keyword =
 let keywords =
   Ss.union (Ss.of_list ec_keyword) (Ss.of_list internal_keyword)
 
+(* The name of the step counter of the [Steps] model.  It is reserved in that
+   model only, so that the output of the other models does not change. *)
+let steps_var = "steps"
+let count_steps = ref false
+
 (* ------------------------------------------------------------------- *)
 (* Easycrypt very simplified (and incomplete) AST. *)
 type ec_op2 =
@@ -586,7 +591,7 @@ module Env: EnvT = struct
       arch;
       pd;
       msfsz;
-      alls = ref keywords;
+      alls = ref (if !count_steps then Ss.add steps_var keywords else keywords);
       vars = Mv.empty;
       funs = Mf.empty;
       array_theories;
@@ -1967,6 +1972,61 @@ module EcLeakConstantTimeGlobal(EE: EcExpression): EcLeakage = struct
   let ec_leak_declassify_mem _env _len _e = []
 end
 
+(* Step counting: a global variable [steps] is increased before every
+   instruction by the instruction's cost, a constant of the source: one for the
+   instruction itself (an assignment, an operator, a call, a test of an [if]
+   or of a [while]), and one for each operator, memory access and array access
+   of its expressions and destinations.  The test of a [while] is paid each
+   time it is evaluated.  Nothing else writes [steps], so its increase over a
+   run is the number of steps of that run, and a bound on it is a bound on the
+   running time (with termination: a total-correctness statement). *)
+module EcLeakSteps(EE: EcExpression): EcLeakage = struct
+
+  let rec size_e e =
+    match e with
+    | Pconst _ | Pbool _ | Parr_init _ | Pvar _ -> 0
+    | Pload (_,_,e) | Pget (_,_,_,_,e) | Psub (_,_,_,_,e) | Papp1 (_, e) ->
+        1 + size_e e
+    | Papp2 (_, e1, e2) -> 1 + size_e e1 + size_e e2
+    | PappN (_, es) -> 1 + size_es es
+    | Pif (_, e1, e2, e3) -> 1 + size_e e1 + size_e e2 + size_e e3
+  and size_es es = List.fold_left (fun n e -> n + size_e e) 0 es
+
+  let size_lv = function
+    | Lnone _ | Lvar _ -> 0
+    | Laset (_,_,_,_,e) | Lasub (_,_,_,_,e) | Lmem (_,_,_,e) -> 1 + size_e e
+
+  let ec_steps n =
+    if n = 0 then []
+    else
+      [ESasgn ([LvIdent [steps_var]],
+               Eop2 (Plus, ec_ident steps_var, Econst (Z.of_int n)))]
+
+  (* the instruction and its expressions *)
+  let ec_leaks_es _env es = ec_steps (1 + size_es es)
+  let ec_leaks_opn env es = ec_leaks_es env es
+  (* its destinations *)
+  let ec_leaks_lvs _env lvs =
+    ec_steps (List.fold_left (fun n lv -> n + size_lv lv) 0 lvs)
+
+  let ec_leaking_if env e c1 c2 =
+    ec_steps (1 + size_e e) @ [ESif (EE.toec_expr env e, c1 env, c2 env)]
+
+  let ec_leaking_while env e c =
+    let test = ec_steps (1 + size_e e) in
+    test @ [ESwhile (EE.toec_expr env e, c env @ test)]
+
+  let global_leakage_vars _env = [(steps_var, "int")]
+  let leakage_imports _env = []
+  let ec_fun_leak_init _env _f = []
+  let ec_leak_ret _env _f ret = ret
+  let ec_leak_rty _env _f rtys = rtys
+  let ec_leak_call_lvs _env _f = []
+  let ec_leak_call_acc _env _f = []
+  let ec_leak_declassify _env _e = ec_steps 1
+  let ec_leak_declassify_mem _env _len _e = ec_steps 1
+end
+
 (* [LeakValue] computes the EasyCrypt expression that represents the full
    leakage of a Jasmin value, used both by [EcLeakConstantTime]'s
    condition leaks and by [EcLeakDeclassify]'s
@@ -2232,7 +2292,20 @@ struct
     let s = Format.asprintf "%a" (pp_opn pd msfsz asmOp) o in
     if Ss.mem s keywords then s^"_" else s
 
-  let rec toec_cmd asmOp env c = List.flatten (List.map (toec_instr asmOp env) c)
+  (* [Steps] model: two consecutive additions to the counter are one. *)
+  let rec merge_steps = function
+    | ESasgn ([LvIdent [x]], Eop2 (Plus, Eident [x'], Econst a))
+      :: ESasgn ([LvIdent [y]], Eop2 (Plus, Eident [y'], Econst b)) :: c
+      when !count_steps && x = steps_var && x' = steps_var
+           && y = steps_var && y' = steps_var ->
+        merge_steps
+          (ESasgn ([LvIdent [x]], Eop2 (Plus, Eident [x'], Econst (Z.add a b)))
+           :: c)
+    | i :: c -> i :: merge_steps c
+    | [] -> []
+
+  let rec toec_cmd asmOp env c =
+    merge_steps (List.flatten (List.map (toec_instr asmOp env) c))
 
   and toec_instr asmOp env i =
       match i.i_desc with
@@ -2527,6 +2600,7 @@ let extract ((globs,funcs):('info, 'asm) prog) arch pd msfsz asmOp (model: model
     else false in
   let funcs = List.rev (List.filter dofun funcs) in
   let array_theories = ref Sarraytheory.empty in
+  count_steps := (model = Steps);
   let env = Env.empty arch pd msfsz array_theories in
   let module EA: EcArray = (val match amodel with
     | ArrayOld -> (module EcArrayOld: EcArray)
@@ -2544,6 +2618,7 @@ let extract ((globs,funcs):('info, 'asm) prog) arch pd msfsz asmOp (model: model
     | Declassify ->
         let module D = struct let leaking = leaking_funcs funcs end in
         (module EcLeakDeclassify(EA)(EE)(D): EcLeakage)
+    | Steps -> (module EcLeakSteps(EE): EcLeakage)
   ) in
   let module E = Extraction(EA)(EL) in
   let prog = E.pp_prog env asmOp global_options fmt globs funcs in
